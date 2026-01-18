@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Large File Upload (Chunked)</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 40px;
+      background: #f5f5f5;
+    }
+
+    .container {
+      max-width: 600px;
+      margin: auto;
+      background: white;
+      padding: 30px;
+      border-radius: 8px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.1);
+    }
+
+    button {
+      padding: 10px 20px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+
+    .progress-container {
+      margin-top: 20px;
+      width: 100%;
+      height: 20px;
+      background: #ddd;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #4caf50;
+      transition: width 0.2s;
+    }
+
+    .log {
+      margin-top: 20px;
+      font-size: 14px;
+      max-height: 200px;
+      overflow-y: auto;
+      background: #eee;
+      padding: 10px;
+    }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h2>Chunked File Upload (FastAPI)</h2>
+
+  <input type="file" id="fileInput" accept=".csv"/>
+  <br><br>
+
+  <button onclick="startUpload()">Upload</button>
+
+  <div class="progress-container">
+    <div class="progress-bar" id="progressBar"></div>
+  </div>
+
+  <div class="log" id="log"></div>
+</div>
+
+<script>
+  const API_BASE = "http://127.0.0.1:8000/uploads";
+  const CHUNK_SIZE = 1 * 1024 * 1024;
+
+  const logEl = document.getElementById("log");
+  const progressBar = document.getElementById("progressBar");
+
+  function log(msg) {
+    logEl.innerHTML += msg + "<br>";
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  async function startUpload() { 
+    const fileInput = document.getElementById("fileInput");
+    const file = fileInput.files[0];
+
+    if (!file) {
+      alert("Select a file first");
+      return;
+    }
+
+    log(`Selected file: ${file.name} (${file.size} bytes)`);
+
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+    // -----------------------
+    // INIT UPLOAD
+    // -----------------------
+    log("Initializing upload...");
+
+    const initRes = await fetch(`${API_BASE}/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: file.name,
+        size_bytes: file.size,
+        total_chunks: totalChunks,
+      }),
+    });
+
+    if (!initRes.ok) {
+      log("Init failed");
+      return;
+    }
+
+    const { upload_id } = await initRes.json();
+    log(`Upload ID: ${upload_id}`);
+
+    // -----------------------
+    // UPLOAD CHUNKS
+    // -----------------------
+    for (let index = 0; index < totalChunks; index++) {
+      const start = index * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const chunk = file.slice(start, end);
+
+      log(`Uploading chunk ${index + 1}/${totalChunks}`);
+
+      const res = await fetch(
+        `${API_BASE}/chunk?upload_id=${upload_id}&chunk_index=${index}`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": chunk.size,
+            "Connection": "close"
+          },
+          body: chunk,
+        }
+      );
+
+      if (!res.ok) {
+        log(`❌ Chunk ${index} failed`);
+        return;
+      }
+
+      const progress = Math.round(((index + 1) / totalChunks) * 100);
+      progressBar.style.width = progress + "%";
+    }
+
+    // -----------------------
+    // COMPLETE UPLOAD
+    // -----------------------
+    log("Finalizing upload...");
+
+    const completeRes = await fetch(
+      `${API_BASE}/complete/${upload_id}`,
+      { method: "POST" }
+    );
+
+    if (!completeRes.ok) {
+      log("Merge failed");
+      return;
+    }
+
+    const result = await completeRes.json();
+    log("Upload completed");
+    log(`Saved at: ${result.path}`);
+  }
+</script>
+
+</body>
+</html>
