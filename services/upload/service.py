@@ -60,10 +60,10 @@ class DataUploader:
                 chunk_index=chunk_index
             )
 
-            # await self.metadata.mark_chunk_received(
-            #     upload_id=upload_id,
-            #     chunk_index=chunk_index
-            # )
+            await self.metadata.mark_chunk_received(
+                upload_id=upload_id,
+                chunk_index=chunk_index
+            )
 
         except CancelledError:
             print(f"Client disconnected during chunk {chunk_index}")

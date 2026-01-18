@@ -3,6 +3,8 @@ from core import UPLOAD_DIR, DATASET_DIR
 from fastapi import Request
 from starlette.requests import ClientDisconnect
 from asyncio import CancelledError
+from typing import AsyncGenerator
+from pathlib import Path
 import aiofiles
 import shutil
 import os
@@ -20,6 +22,29 @@ class LocalStorage(StorageBackend):
         self.chunk_upload_dir.mkdir(parents=True, exist_ok=True)
         self.merge_dir.mkdir(parents=True, exist_ok=True)
 
+
+    @staticmethod
+    async def request_byte_stream(
+        request: Request,
+    ) -> AsyncGenerator[bytes, None]:
+        try:
+            async for data in request.stream():
+                if data:
+                    yield data
+        except ClientDisconnect:
+            print("client disconnected.")
+            raise
+        except CancelledError:
+            print("cancelled.")
+            raise
+
+    @staticmethod
+    async def write_stream_to_file(byte_stream: AsyncGenerator[bytes, None], temp_path: Path):
+        async with aiofiles.open(temp_path, "wb") as out_file:
+            async for chunk in byte_stream:
+                await out_file.write(chunk)
+            await out_file.flush()
+            # os.fsync(out_file.fileno())
     # -----------------------
     # SAVE CHUNK
     # -----------------------
@@ -35,29 +60,42 @@ class LocalStorage(StorageBackend):
             return
 
         try:
-            async with aiofiles.open(temp_chunk, "wb") as out_file:
-                async for data in request.stream():
-                    await out_file.write(data)
+            byte_stream = self.request_byte_stream(request)
+            await self.write_stream_to_file(byte_stream=byte_stream,
+            temp_path=temp_chunk)
+            temp_chunk.replace(final_chunk)
 
-                # ensure data is flushed to disk
-                # await out_file.flush()
-                # os.fsync(out_file.fileno())
-            
-            # atomic rename after successful write
-            temp_chunk.rename(final_chunk)
-
-        except CancelledError:
-            if temp_chunk.exists():
-                temp_chunk.unlink()
-            print(f"[UPLOAD] Cancelled during chunk {chunk_index}")
-            raise
-
-        except ClientDisconnect:
+        except (ClientDisconnect, CancelledError):
             temp_chunk.unlink(missing_ok=True)
             raise RuntimeError("Client disconnected during chunk upload")
+
         except Exception:
             temp_chunk.unlink(missing_ok=True)
             raise
+        # try:
+        #     async with aiofiles.open(temp_chunk, "wb") as out_file:
+        #         async for data in request.stream():
+        #             await out_file.write(data)
+
+        #         # ensure data is flushed to disk
+        #         await out_file.flush()
+        #         # os.fsync(out_file.fileno())
+            
+        #     # atomic rename after successful write
+        #     temp_chunk.rename(final_chunk)
+
+        # except CancelledError:
+        #     if temp_chunk.exists():
+        #         temp_chunk.unlink()
+        #     print(f"[UPLOAD] Cancelled during chunk {chunk_index}")
+        #     raise
+
+        # except ClientDisconnect:
+        #     temp_chunk.unlink(missing_ok=True)
+        #     raise RuntimeError("Client disconnected during chunk upload")
+        # except Exception:
+        #     temp_chunk.unlink(missing_ok=True)
+        #     raise
 
     # -----------------------
     # MERGE CHUNKS

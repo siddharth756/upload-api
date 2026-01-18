@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Large File Upload (Chunked)</title>
+  <title>Large File Upload (Chunked + Queue)</title>
   <style>
     body {
       font-family: Arial, sans-serif;
@@ -54,7 +54,7 @@
 <body>
 
 <div class="container">
-  <h2>Chunked File Upload (FastAPI)</h2>
+  <h2>Chunked File Upload (Queue Based)</h2>
 
   <input type="file" id="fileInput" accept=".csv"/>
   <br><br>
@@ -70,20 +70,26 @@
 
 <script>
   const API_BASE = "http://127.0.0.1:8000/uploads";
-  const CHUNK_SIZE = 1 * 1024 * 1024;
+  const CHUNK_SIZE = 5 * 1024 * 1024; // 1MB
+  const MAX_RETRIES = 3;
 
   const logEl = document.getElementById("log");
   const progressBar = document.getElementById("progressBar");
+
+  let uploadQueue = [];
+  let isUploading = false;
 
   function log(msg) {
     logEl.innerHTML += msg + "<br>";
     logEl.scrollTop = logEl.scrollHeight;
   }
 
-  async function startUpload() { 
-    const fileInput = document.getElementById("fileInput");
-    const file = fileInput.files[0];
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
 
+  async function startUpload() {
+    const file = document.getElementById("fileInput").files[0];
     if (!file) {
       alert("Select a file first");
       return;
@@ -93,11 +99,8 @@
 
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
-    // -----------------------
-    // INIT UPLOAD
-    // -----------------------
+    // INIT
     log("Initializing upload...");
-
     const initRes = await fetch(`${API_BASE}/init`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -109,63 +112,94 @@
     });
 
     if (!initRes.ok) {
-      log("Init failed");
+      log("❌ Init failed");
       return;
     }
 
     const { upload_id } = await initRes.json();
     log(`Upload ID: ${upload_id}`);
 
-    // -----------------------
-    // UPLOAD CHUNKS
-    // -----------------------
-    for (let index = 0; index < totalChunks; index++) {
-      const start = index * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
-      const chunk = file.slice(start, end);
+    // CREATE QUEUE
+    uploadQueue = [];
+    for (let i = 0; i < totalChunks; i++) {
+      uploadQueue.push({ index: i, retries: 0 });
+    }
 
+    processQueue(upload_id, file, totalChunks);
+  }
+
+  async function processQueue(upload_id, file, totalChunks) {
+    if (isUploading) return;
+    isUploading = true;
+
+    while (uploadQueue.length > 0) {
+      const task = uploadQueue.shift();
+      const ok = await uploadChunk(upload_id, file, task, totalChunks);
+      if (!ok) {
+        isUploading = false;
+        return;
+      }
+    }
+
+    isUploading = false;
+    await finalizeUpload(upload_id);
+  }
+
+  async function uploadChunk(upload_id, file, task, totalChunks) {
+    const index = task.index;
+    const start = index * CHUNK_SIZE;
+    const end = Math.min(start + CHUNK_SIZE, file.size);
+    const chunk = file.slice(start, end);
+
+    try {
       log(`Uploading chunk ${index + 1}/${totalChunks}`);
 
       const res = await fetch(
         `${API_BASE}/chunk?upload_id=${upload_id}&chunk_index=${index}`,
         {
           method: "PUT",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "Content-Length": chunk.size,
-            "Connection": "close"
-          },
+          headers: { "Content-Type": "application/octet-stream" },
           body: chunk,
         }
       );
 
-      if (!res.ok) {
-        log(`❌ Chunk ${index} failed`);
-        return;
-      }
+      if (!res.ok) throw new Error("Upload failed");
 
       const progress = Math.round(((index + 1) / totalChunks) * 100);
       progressBar.style.width = progress + "%";
-    }
 
-    // -----------------------
-    // COMPLETE UPLOAD
-    // -----------------------
+      return true;
+
+    } catch (err) {
+      task.retries++;
+
+      if (task.retries <= MAX_RETRIES) {
+        log(`⚠ Retry ${task.retries} for chunk ${index}`);
+        await sleep(1000 * task.retries);
+        uploadQueue.unshift(task);
+        return true;
+      }
+
+      log(`❌ Chunk ${index} failed permanently`);
+      return false;
+    }
+  }
+
+  async function finalizeUpload(upload_id) {
     log("Finalizing upload...");
 
-    const completeRes = await fetch(
-      `${API_BASE}/complete/${upload_id}`,
-      { method: "POST" }
-    );
+    const res = await fetch(`${API_BASE}/complete/${upload_id}`, {
+      method: "POST"
+    });
 
-    if (!completeRes.ok) {
-      log("Merge failed");
+    if (!res.ok) {
+      log("❌ Merge failed");
       return;
     }
 
-    const result = await completeRes.json();
-    log("Upload completed");
-    log(`Saved at: ${result.path}`);
+    const data = await res.json();
+    log("✅ Upload completed");
+    log(`Saved at: ${data.path}`);
   }
 </script>
 
